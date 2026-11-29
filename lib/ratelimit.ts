@@ -112,34 +112,59 @@ async function redisIncr(date: string, clientKey: string): Promise<number> {
 
 // Netlify 自带的键值存储：部署在 Netlify 上时无需任何第三方账号即可持久化计数，
 // 跨函数实例共享（不像 /tmp 那样各算各的）。
+//
+// 需要两个环境变量（在 Netlify 站点设置里配置）：
+//   NETLIFY_SITE_ID      —— 站点 ID
+//   NETLIFY_BLOBS_TOKEN  —— Netlify 个人访问令牌（有 Blobs 读写权限）
 function blobsEnabled(): boolean {
-  return Boolean(
-    process.env.NETLIFY ||
-      process.env.NEXT_PUBLIC_NETLIFY ||
-      process.env.SITE_ID ||
-      process.env.NETLIFY_BLOBS_CONTEXT
-  );
+  if (!process.env.NETLIFY_SITE_ID || !process.env.NETLIFY_BLOBS_TOKEN) return false;
+  if (blobsDisabled) return false;
+  return true;
 }
+
+// 一旦确认不可用就本次进程内不再尝试，避免每个请求都白等超时
+let blobsDisabled = false;
 
 async function blobsStore() {
   const { getStore } = await withTimeout(import('@netlify/blobs'));
-  return getStore({ name: 'etsy-tag-usage', consistency: 'strong' });
+  return getStore({
+    name: 'etsy-tag-usage',
+    consistency: 'strong',
+    siteID: process.env.NETLIFY_SITE_ID as string,
+    token: process.env.NETLIFY_BLOBS_TOKEN as string,
+  });
 }
 
 async function blobsRead(date: string, clientKey: string): Promise<number> {
-  const store = await blobsStore();
-  const raw = await withTimeout(store.get(`${date}:${clientKey}`));
-  const n = Number(raw ?? 0);
-  return Number.isFinite(n) ? n : 0;
+  try {
+    const store = await blobsStore();
+    const raw = await withTimeout(store.get(`${date}:${clientKey}`));
+    const n = Number(raw ?? 0);
+    return Number.isFinite(n) ? n : 0;
+  } catch (err) {
+    if (blobsFatal(err)) blobsDisabled = true;
+    throw err;
+  }
 }
 
 async function blobsIncr(date: string, clientKey: string): Promise<number> {
-  const store = await blobsStore();
-  const key = `${date}:${clientKey}`;
-  const cur = Number((await withTimeout(store.get(key))) ?? 0);
-  const next = (Number.isFinite(cur) ? cur : 0) + 1;
-  await withTimeout(store.set(key, String(next)));
-  return next;
+  try {
+    const store = await blobsStore();
+    const key = `${date}:${clientKey}`;
+    const cur = Number((await withTimeout(store.get(key))) ?? 0);
+    const next = (Number.isFinite(cur) ? cur : 0) + 1;
+    await withTimeout(store.set(key, String(next)));
+    return next;
+  } catch (err) {
+    if (blobsFatal(err)) blobsDisabled = true;
+    throw err;
+  }
+}
+
+// 配置或权限类错误才需要永久关闭；偶发网络错误留给下一次请求重试
+function blobsFatal(err: unknown): boolean {
+  const msg = String((err as Error)?.message ?? err);
+  return /missing|not configured|unauthorized|401|403|invalid/i.test(msg);
 }
 
 // ---------------------------------------------------------------- File backend
