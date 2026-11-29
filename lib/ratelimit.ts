@@ -125,21 +125,29 @@ function blobsEnabled(): boolean {
 // 一旦确认不可用就本次进程内不再尝试，避免每个请求都白等超时
 let blobsDisabled = false;
 
-async function blobsStore() {
-  const { getStore } = await withTimeout(import('@netlify/blobs'));
-  return getStore({
-    name: 'etsy-tag-usage',
-    consistency: 'strong',
-    siteID: process.env.NETLIFY_SITE_ID as string,
-    token: process.env.NETLIFY_BLOBS_TOKEN as string,
-  });
+// 直接调用 Netlify Blobs 的 REST 接口，避免在函数里加载 SDK 造成的挂起
+const BLOBS_STORE = 'etsy-tag-usage';
+
+function blobsUrl(date: string, clientKey: string): string {
+  const siteId = process.env.NETLIFY_SITE_ID as string;
+  const key = encodeURIComponent(`${date}:${clientKey}`);
+  return `https://api.netlify.com/api/v1/blobs/${siteId}/${BLOBS_STORE}/${key}`;
+}
+
+function blobsHeaders(): Record<string, string> {
+  return { Authorization: `Bearer ${process.env.NETLIFY_BLOBS_TOKEN}` };
 }
 
 async function blobsRead(date: string, clientKey: string): Promise<number> {
   try {
-    const store = await blobsStore();
-    const raw = await withTimeout(store.get(`${date}:${clientKey}`));
-    const n = Number(raw ?? 0);
+    const res = await fetch(blobsUrl(date, clientKey), {
+      headers: blobsHeaders(),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
+    });
+    if (res.status === 404) return 0;
+    if (!res.ok) throw new Error(`blobs-http-${res.status}`);
+    const n = Number((await res.text()).trim());
     return Number.isFinite(n) ? n : 0;
   } catch (err) {
     if (blobsFatal(err)) blobsDisabled = true;
@@ -149,11 +157,16 @@ async function blobsRead(date: string, clientKey: string): Promise<number> {
 
 async function blobsIncr(date: string, clientKey: string): Promise<number> {
   try {
-    const store = await blobsStore();
-    const key = `${date}:${clientKey}`;
-    const cur = Number((await withTimeout(store.get(key))) ?? 0);
-    const next = (Number.isFinite(cur) ? cur : 0) + 1;
-    await withTimeout(store.set(key, String(next)));
+    const cur = await blobsRead(date, clientKey);
+    const next = cur + 1;
+    const res = await fetch(blobsUrl(date, clientKey), {
+      method: 'PUT',
+      headers: { ...blobsHeaders(), 'Content-Type': 'text/plain' },
+      body: String(next),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`blobs-http-${res.status}`);
     return next;
   } catch (err) {
     if (blobsFatal(err)) blobsDisabled = true;
