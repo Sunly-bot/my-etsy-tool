@@ -88,6 +88,40 @@ async function redisIncr(date: string, clientKey: string): Promise<number> {
   return Number.isFinite(n) ? n : 0;
 }
 
+// ---------------------------------------------------------------- Netlify Blobs
+
+// Netlify 自带的键值存储：部署在 Netlify 上时无需任何第三方账号即可持久化计数，
+// 跨函数实例共享（不像 /tmp 那样各算各的）。
+function blobsEnabled(): boolean {
+  return Boolean(
+    process.env.NETLIFY ||
+      process.env.NEXT_PUBLIC_NETLIFY ||
+      process.env.SITE_ID ||
+      process.env.NETLIFY_BLOBS_CONTEXT
+  );
+}
+
+async function blobsStore() {
+  const { getStore } = await import('@netlify/blobs');
+  return getStore({ name: 'etsy-tag-usage', consistency: 'strong' });
+}
+
+async function blobsRead(date: string, clientKey: string): Promise<number> {
+  const store = await blobsStore();
+  const raw = await store.get(`${date}:${clientKey}`);
+  const n = Number(raw ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+async function blobsIncr(date: string, clientKey: string): Promise<number> {
+  const store = await blobsStore();
+  const key = `${date}:${clientKey}`;
+  const cur = Number((await store.get(key)) ?? 0);
+  const next = (Number.isFinite(cur) ? cur : 0) + 1;
+  await store.set(key, String(next));
+  return next;
+}
+
 // ---------------------------------------------------------------- File backend
 
 function dataDir(): string {
@@ -142,6 +176,13 @@ async function readCount(date: string, clientKey: string): Promise<number> {
     try {
       return await redisGet(date, clientKey);
     } catch {
+      /* fall through to next backend */
+    }
+  }
+  if (blobsEnabled()) {
+    try {
+      return await blobsRead(date, clientKey);
+    } catch {
       /* fall through to file */
     }
   }
@@ -156,6 +197,13 @@ async function incrCount(date: string, clientKey: string): Promise<number> {
   if (redisConfig()) {
     try {
       return await redisIncr(date, clientKey);
+    } catch {
+      /* fall through to next backend */
+    }
+  }
+  if (blobsEnabled()) {
+    try {
+      return await blobsIncr(date, clientKey);
     } catch {
       /* fall through to file */
     }
