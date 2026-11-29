@@ -1,0 +1,104 @@
+ »   Warning: --build is now the default and can safely be omitted.
+​
+Netlify Build                                                 
+────────────────────────────────────────────────────────────────
+​
+> Version
+  @netlify/build 37.7.6
+​
+> Flags
+  accountId: 6b0bd5d2662f333c586186a7
+  deployId: 6b0bda80da1877911f7e1e01
+​
+> Current directory
+  G:\my-etsy-tool
+​
+> Config file
+  G:\my-etsy-tool\netlify.toml
+​
+> Context
+  production
+​
+> Using Next.js Runtime - v5.16.9
+​
+build.command from netlify.toml                               
+────────────────────────────────────────────────────────────────
+​
+$ npm run build
+
+> my-etsy-tool@0.1.0 build
+> next build
+
+▲ Next.js 16.3.5 (Turbopack)
+- Environments: .env.local
+✓ Running next.config.ts took 102ms
+
+  Creating an optimized production build ...
+✓ Compiled successfully in 3.2s
+  Running TypeScript ...
+  Finished TypeScript in 3.5s ...
+  Collecting page data using 8 workers ...
+  Generating static pages using 8 workers (0/7) ...
+  Generating static pages using 8 workers (1/7) 
+  Generating static pages using 8 workers (3/7) 
+  Generating static pages using 8 workers (5/7) 
+✓ Generating static pages using 8 workers (7/7) in 2.0s
+  Finalizing page optimization ...
+
+Route (app)
+┌ ○ /
+├ ○ /_not-found
+├ ƒ /api/generate-tags
+├ ○ /privacy
+└ ○ /terms
+
+
+○  (Static)   prerendered as static content
+ƒ  (Dynamic)  server-rendered on demand
+
+​
+(build.command completed in 19.3s)
+​
+Functions bundling                                            
+────────────────────────────────────────────────────────────────
+​
+Packaging Functions from .netlify\functions-internal directory:
+ - ___netlify-server-handler\___netlify-server-handler.mjs
+​
+​
+(Functions bundling completed in 2.7s)
+
+Deploying to Netlify
+────────────────────────────────────────────────────────────────
+
+[32mDeploy path: [39m       G:\my-etsy-tool\.next
+[32mConfiguration path: [39mG:\my-etsy-tool\netlify.toml
+
+⠋ Uploading blobs to deploy store...
+
+√ Finished uploading blobs to deploy store
+⠋ Preparing deploy...
+⠋ Looking for a functions cache...
+√ Deploying functions from cache (use --skip-functions-cache to override)
+√ Deploying 29 files and 1 function
+⠋ Checking what needs to be uploaded...
+√ Found 3 files and 1 function to upload
+⠋ Uploading 4 files
+√ Finished uploading 4 assets
+⠋ Waiting for deploy to go live...
+√ Deploy is live!
+​
+Netlify Build Complete                                        
+────────────────────────────────────────────────────────────────
+​
+(Netlify Build completed in 1m 15.9s)
+
+🚀 Deploy complete
+────────────────────────────────────────────────────────────────
+
+Production URL: <https://sunly-etsy-tags.netlify.app>
+Unique deploy URL: <https://6b0bda80da1877911f7e1e01--sunly-etsy-tags.netlify.app>
+
+Build logs: <https://app.netlify.com/projects/sunly-etsy-tags/deploys/6b0bda80da1877911f7e1e01>
+Function logs: <https://app.netlify.com/projects/sunly-etsy-tags/logs/functions>
+Edge function logs: <https://app.netlify.com/projects/sunly-etsy-tags/logs/edge-functions>

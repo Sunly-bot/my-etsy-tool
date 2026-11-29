@@ -42,3 +42,6 @@ next-env.d.ts
 
 # rate-limit usage data (runtime generated)
 /data
+
+# Local Netlify folder
+.netlify
