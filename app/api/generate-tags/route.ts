@@ -41,12 +41,32 @@ function parseJsonLoose(content: string): unknown {
   }
 }
 
-function normalizeTags(input: unknown): string[] {
-  if (!Array.isArray(input)) return [];
-  return input
-    .map((t) => String(t ?? '').trim())
-    .filter((t) => t.length > 0)
-    .slice(0, 13);
+const TAG_MAX_LEN = 20;
+const TAG_TARGET = 13;
+
+// 规范化标签：去空白、去空值、去重复（忽略大小写与词序），并标记超长项
+function coerceTags(input: unknown): { tags: string[]; bad: string[] } {
+  const raw = Array.isArray(input) ? input : [];
+  const seen = new Set<string>();
+  const tags: string[] = [];
+  const bad: string[] = [];
+
+  for (const item of raw) {
+    const tag = String(item ?? '').trim().replace(/\s+/g, ' ');
+    if (!tag) continue;
+    // 词序无关的指纹，避免 "silver gift for anniversary" / "silver anniversary gift" 这类近重复
+    const signal = tag.toLowerCase().split(' ').sort().join(' ');
+    if (seen.has(signal)) continue;
+    seen.add(signal);
+    if (tag.length > TAG_MAX_LEN) {
+      bad.push(tag);
+      continue;
+    }
+    tags.push(tag);
+    if (tags.length >= TAG_TARGET) break;
+  }
+
+  return { tags, bad };
 }
 
 export async function POST(req: Request) {
@@ -137,21 +157,25 @@ export async function POST(req: Request) {
         : `Product title: ${title}\nCategory: ${category}`;
 
     // 3. Call the AI
-    const completion = await openai.chat.completions.create({
-      model: 'glm-4-flash',
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    });
+    const askModel = async (sys: string, user: string) => {
+      const completion = await openai.chat.completions.create({
+        model: 'glm-4-flash',
+        messages: [
+          { role: 'system', content: sys },
+          { role: 'user', content: user },
+        ],
+      });
+      return completion.choices[0]?.message?.content || '';
+    };
 
-    const content = completion.choices[0]?.message?.content || '';
+    const content = await askModel(systemPrompt, userPrompt);
     const parsed = parseJsonLoose(content);
 
-    let tags: string[] = [];
     let issues: TagIssue[] = [];
     let notes: TagNote[] = [];
     let verdict = '';
+    let tags: string[] = [];
+    let bad: string[] = [];
 
     if (mode === 'audit') {
       const obj = (parsed ?? {}) as {
@@ -160,7 +184,7 @@ export async function POST(req: Request) {
         tags?: unknown;
         notes?: unknown;
       };
-      tags = normalizeTags(obj.tags);
+      ({ tags, bad } = coerceTags(obj.tags));
       verdict = String(obj.verdict ?? '').slice(0, 200);
       if (Array.isArray(obj.issues)) {
         issues = obj.issues
@@ -190,7 +214,40 @@ export async function POST(req: Request) {
       // 生成模式：模型可能返回数组，也可能返回 { tags: [...] }
       const asArray = Array.isArray(parsed) ? parsed : null;
       const asObject = parsed && !Array.isArray(parsed) ? (parsed as { tags?: unknown }) : null;
-      tags = normalizeTags(asArray ?? asObject?.tags ?? []);
+      ({ tags, bad } = coerceTags(asArray ?? asObject?.tags ?? []));
+    }
+
+    // 3b. 标签不足 13 条（超长或重复被剔除）时，做一次定向返修
+    if (tags.length < TAG_TARGET) {
+      const problems: string[] = [];
+      if (bad.length) {
+        problems.push(`These exceed 20 characters and were rejected: ${bad.join(', ')}`);
+      }
+      if (tags.length < TAG_TARGET) {
+        problems.push(`Only ${tags.length} usable tags survived (duplicates or length).`);
+      }
+      const repairSystem = [
+        'You fix Etsy tag sets. Return exactly 13 tags that each fit inside 20 characters.',
+        'Every tag must be a distinct buyer search phrase; no near-duplicates, no single vague words like "gift".',
+        'Count characters carefully - 20 is a hard limit, including spaces.',
+        'Reply with a pure JSON array of 13 strings only, no commentary, no code fences.',
+      ].join('\n');
+      const repairUser = [
+        `Listing title: ${title}`,
+        `Category: ${category || 'not specified'}`,
+        problems.join('\n'),
+        'Keep the tags that already work if they are in this list, and replace the rest:',
+        `Working tags: ${tags.join(', ')}`,
+      ].join('\n');
+
+      const repairContent = await askModel(repairSystem, repairUser);
+      const repairParsed = parseJsonLoose(repairContent);
+      const repaired = coerceTags(
+        Array.isArray(repairParsed)
+          ? repairParsed
+          : (repairParsed as { tags?: unknown } | null)?.tags
+      );
+      tags = repaired.tags.length > tags.length ? repaired.tags : tags;
     }
 
     if (tags.length === 0) {
