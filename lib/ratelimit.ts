@@ -15,6 +15,25 @@
 
 export const DAILY_LIMIT = 10;
 
+// 单次存储操作的最长等待时间：任何后端卡住都立刻退到下一个，保证接口不挂死
+const STORAGE_TIMEOUT_MS = 3000;
+
+function withTimeout<T>(p: Promise<T>, ms = STORAGE_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('storage-timeout')), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
 type UsageFile = {
   date: string;
   counters: Record<string, number>;
@@ -61,6 +80,7 @@ async function redisCmd(cmd: (string | number)[]): Promise<unknown> {
     },
     body: JSON.stringify(cmd),
     cache: 'no-store',
+    signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`redis-http-${res.status}`);
   const data = (await res.json()) as { result?: unknown; error?: string };
@@ -102,13 +122,13 @@ function blobsEnabled(): boolean {
 }
 
 async function blobsStore() {
-  const { getStore } = await import('@netlify/blobs');
+  const { getStore } = await withTimeout(import('@netlify/blobs'));
   return getStore({ name: 'etsy-tag-usage', consistency: 'strong' });
 }
 
 async function blobsRead(date: string, clientKey: string): Promise<number> {
   const store = await blobsStore();
-  const raw = await store.get(`${date}:${clientKey}`);
+  const raw = await withTimeout(store.get(`${date}:${clientKey}`));
   const n = Number(raw ?? 0);
   return Number.isFinite(n) ? n : 0;
 }
@@ -116,9 +136,9 @@ async function blobsRead(date: string, clientKey: string): Promise<number> {
 async function blobsIncr(date: string, clientKey: string): Promise<number> {
   const store = await blobsStore();
   const key = `${date}:${clientKey}`;
-  const cur = Number((await store.get(key)) ?? 0);
+  const cur = Number((await withTimeout(store.get(key))) ?? 0);
   const next = (Number.isFinite(cur) ? cur : 0) + 1;
-  await store.set(key, String(next));
+  await withTimeout(store.set(key, String(next)));
   return next;
 }
 
