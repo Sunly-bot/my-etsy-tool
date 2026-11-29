@@ -43,30 +43,64 @@ function parseJsonLoose(content: string): unknown {
 
 const TAG_MAX_LEN = 20;
 const TAG_TARGET = 13;
+const CANDIDATE_COUNT = 24;
+const MAX_PER_FIRST_WORD = 3;
 
-// 规范化标签：去空白、去空值、去重复（忽略大小写与词序），并标记超长项
-function coerceTags(input: unknown): { tags: string[]; bad: string[] } {
+// 把模型给的候选池清一遍：去空白、丢超长、去近重复
+function cleanPool(input: unknown): { pool: string[]; bad: string[]; dropped: string[] } {
   const raw = Array.isArray(input) ? input : [];
   const seen = new Set<string>();
-  const tags: string[] = [];
+  const pool: string[] = [];
   const bad: string[] = [];
+  const dropped: string[] = [];
 
   for (const item of raw) {
     const tag = String(item ?? '').trim().replace(/\s+/g, ' ');
     if (!tag) continue;
     // 词序无关的指纹，避免 "silver gift for anniversary" / "silver anniversary gift" 这类近重复
     const signal = tag.toLowerCase().split(' ').sort().join(' ');
-    if (seen.has(signal)) continue;
+    if (seen.has(signal)) {
+      dropped.push(tag);
+      continue;
+    }
     seen.add(signal);
     if (tag.length > TAG_MAX_LEN) {
       bad.push(tag);
       continue;
     }
-    tags.push(tag);
-    if (tags.length >= TAG_TARGET) break;
+    pool.push(tag.toLowerCase());
   }
 
-  return { tags, bad };
+  return { pool, bad, dropped };
+}
+
+// 从候选池里挑 13 条：优先更具体的多词短语，并限制同一首词最多出现 3 次
+function pickTags(pool: string[]): string[] {
+  const ranked = [...pool].sort((a, b) => {
+    const wordsA = a.split(' ').length;
+    const wordsB = b.split(' ').length;
+    const scoreA = (wordsA >= 2 ? 100 : 0) + a.length;
+    const scoreB = (wordsB >= 2 ? 100 : 0) + b.length;
+    return scoreB - scoreA;
+  });
+
+  const picked: string[] = [];
+  const counts = new Map<string, number>();
+
+  for (const cap of [MAX_PER_FIRST_WORD, MAX_PER_FIRST_WORD + 1, CANDIDATE_COUNT]) {
+    for (const tag of ranked) {
+      if (picked.length >= TAG_TARGET) break;
+      if (picked.includes(tag)) continue;
+      const first = tag.split(' ')[0];
+      const used = counts.get(first) ?? 0;
+      if (used >= cap) continue;
+      picked.push(tag);
+      counts.set(first, used + 1);
+    }
+    if (picked.length >= TAG_TARGET) break;
+  }
+
+  return picked.slice(0, TAG_TARGET);
 }
 
 export async function POST(req: Request) {
@@ -129,30 +163,30 @@ export async function POST(req: Request) {
             '- Buyer intent: tags should be phrases shoppers actually type, not internal descriptions.',
             '- Coverage: does the set cover material, style, occasion, recipient, and gift intent?',
             '',
-            'Then write a replacement set of exactly 13 tags.',
+            'Then write candidate tags for the replacement set: give 24 candidates, we pick the best 13.',
             '',
             'Reply with a single JSON object only (no code fences, no commentary):',
-            '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"the current tag","problem":"max 12 words"}],"tags":["tag1","tag2","...13 items"],"notes":[{"tag":"one of your new tags","why":"max 10 words"}]}',
+            '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"the current tag","problem":"max 12 words"}],"tags":["candidate1","candidate2","...24 items"],"notes":[{"tag":"one of your candidates","why":"max 10 words"}]}',
             '',
-            'Rules for the replacement tags:',
-            '1. Exactly 13 items, all lowercase, English.',
+            'Rules for the candidates:',
+            '1. 24 items, all lowercase, English.',
             '2. HARD LIMIT: every tag must be 20 characters or fewer, spaces included. Count each tag before you answer; a tag of 21 characters is worthless on Etsy.',
             '3. Never abbreviate, hyphenate or cut a word in half to fit. If a phrase is too long, pick a shorter phrase that means the same thing.',
             '4. Tags must read like something a shopper actually types: "moon pendant necklace", "gift for her", "soy candle tin". Do not invent abstract phrases like "silver ring occasion" or "ring elegant style".',
-            '5. No duplicates and no near-duplicates; no more than 3 tags may start with the same first word.',
+            '5. No duplicates and no near-duplicates.',
             '6. Cover different angles: product type, material, style, occasion, recipient, gift.',
             '7. "issues" holds at most 6 items - only the tags that actually have a problem.',
             '8. "notes" holds 3 to 5 items explaining your most important choices.',
           ].join('\n')
         : [
-            'You are an expert Etsy tag strategist. Based on the product title and category provided, generate 13 high-quality English SEO search tags.',
+            'You are an expert Etsy tag strategist. Based on the product title and category provided, write 24 candidate English SEO tags; the best 13 will be picked.',
             '',
             'Requirements:',
             '1. HARD LIMIT: each tag must be 20 characters or fewer, spaces included. Count before answering.',
             '2. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
             '3. Tags must read like real shopper searches, lowercase, no duplicates.',
-            '4. No more than 3 tags may start with the same first word; vary product type, material, style, occasion and recipient.',
-            '5. Return a pure JSON array only, with no extra explanation or code fences (do not use ```json).',
+            '4. Cover different angles: product type, material, style, occasion and recipient.',
+            '5. Return a pure JSON array of 24 strings only, with no extra explanation or code fences (do not use ```json).',
           ].join('\n');
 
     const userPrompt =
@@ -178,7 +212,7 @@ export async function POST(req: Request) {
     let issues: TagIssue[] = [];
     let notes: TagNote[] = [];
     let verdict = '';
-    let tags: string[] = [];
+    let pool: string[] = [];
     let bad: string[] = [];
 
     if (mode === 'audit') {
@@ -188,7 +222,7 @@ export async function POST(req: Request) {
         tags?: unknown;
         notes?: unknown;
       };
-      ({ tags, bad } = coerceTags(obj.tags));
+      ({ pool, bad } = cleanPool(obj.tags));
       verdict = String(obj.verdict ?? '').slice(0, 200);
       if (Array.isArray(obj.issues)) {
         issues = obj.issues
@@ -218,39 +252,41 @@ export async function POST(req: Request) {
       // 生成模式：模型可能返回数组，也可能返回 { tags: [...] }
       const asArray = Array.isArray(parsed) ? parsed : null;
       const asObject = parsed && !Array.isArray(parsed) ? (parsed as { tags?: unknown }) : null;
-      ({ tags, bad } = coerceTags(asArray ?? asObject?.tags ?? []));
+      ({ pool, bad } = cleanPool(asArray ?? asObject?.tags ?? []));
     }
 
-    // 3b. 标签不足 13 条（超长或重复被剔除）时，做一次定向返修
+    let tags = pickTags(pool);
+
+    // 3b. 清完之后不足 13 条时，补一次候选（合并进候选池再挑）
     if (tags.length < TAG_TARGET) {
       const problems: string[] = [];
       if (bad.length) {
         problems.push(`These exceed 20 characters and were rejected: ${bad.join(', ')}`);
       }
-      if (tags.length < TAG_TARGET) {
-        problems.push(`Only ${tags.length} usable tags survived (duplicates or length).`);
-      }
+      problems.push(`Only ${pool.length} usable candidates survived (length or duplicates).`);
       const repairSystem = [
-        'You fix Etsy tag sets. Answer with exactly 13 tags, all lowercase, each 20 characters or fewer including spaces.',
+        `You write Etsy tag candidates. Answer with ${CANDIDATE_COUNT} tags, all lowercase, each 20 characters or fewer including spaces.`,
         'Count every tag before you answer. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
-        'Every tag must read like a real shopper search phrase. No near-duplicates, no more than 3 tags starting with the same word.',
-        'Reply with a pure JSON array of 13 strings only, no commentary, no code fences.',
+        'Every tag must read like a real shopper search phrase. No near-duplicates.',
+        'Avoid the words and phrasings already used in this list, they were rejected or too repetitive:',
+        pool.slice(0, 8).join(', '),
+        `Reply with a pure JSON array of ${CANDIDATE_COUNT} strings only, no commentary, no code fences.`,
       ].join('\n');
       const repairUser = [
         `Listing title: ${title}`,
         `Category: ${category || 'not specified'}`,
         problems.join('\n'),
-        'Rewrite the whole set from scratch with the rules above. Do not reuse broken or truncated tags.',
+        'Write a fresh batch of candidates with the rules above.',
       ].join('\n');
 
       const repairContent = await askModel(repairSystem, repairUser);
       const repairParsed = parseJsonLoose(repairContent);
-      const repaired = coerceTags(
+      const extra = cleanPool(
         Array.isArray(repairParsed)
           ? repairParsed
           : (repairParsed as { tags?: unknown } | null)?.tags
       );
-      tags = repaired.tags.length > tags.length ? repaired.tags : tags;
+      tags = pickTags([...pool, ...extra.pool]);
     }
 
     if (tags.length === 0) {
