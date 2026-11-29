@@ -1,125 +1,207 @@
-// 生成次数限制（每日 10 次 / 每个浏览器）
+// Daily generation quota (10 free generations per browser per day).
 //
-// 设计说明：
-// - 计数以「日期分桶」持久化到文件（data/usage-YYYY-MM-DD.json），
-//   每天自然重置；服务重启后计数不丢失。
-// - key 采用 clientId（浏览器持久 cookie，首次访问由服务端下发）+ 客户端 IP。
-//   这样「每个浏览器」独立计数；清 cookie 会更换 clientId（见 readme 说明）。
-// - 只有在真正调用 AI 之前通过 tryConsume() 计数成功后才会扣减，
-//   避免请求失败也占额度（也可以改成先扣后调，按需调整）。
-
-import { promises as fs } from 'fs';
-import path from 'path';
+// Storage backends (自动选择，按优先级):
+// 1. Upstash Redis (REST API) —— 生产环境推荐。设置以下任意一组环境变量即可：
+//      UPSTASH_REDIS_REST_URL + UPSTASH_REDIS_REST_TOKEN
+//      KV_REST_API_URL       + KV_REST_API_TOKEN        (Vercel KV / Marketplace Upstash 自动注入)
+// 2. 本地文件 —— 本地开发 / 自建服务器（可写磁盘）使用：
+//      <项目根>/data/usage-YYYY-MM-DD.json
+// 3. 可写临时目录 —— Serverless 环境无 Redis 时的兜底（/tmp），实例重启会丢失计数。
+//
+// 任何存储故障都不会让接口 500：计数失败视为「未超限」，优先保证用户能用。
+//
+// key 采用 clientId（浏览器持久 cookie，服务端下发）+ 客户端 IP，
+// 因此「每个浏览器」独立计数。仅当 AI 调用成功后 commit() 才扣次数。
 
 export const DAILY_LIMIT = 10;
-
-// 计数文件目录（放在项目根下 data/）
-const DATA_DIR = path.join(process.cwd(), 'data');
 
 type UsageFile = {
   date: string;
   counters: Record<string, number>;
 };
 
-// 用「日期」得到文件名，实现每天自然重置
-function todayKey(): string {
-  // 按服务器本地时区计算自然日
-  const d = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-function fileFor(date: string): string {
-  return path.join(DATA_DIR, `usage-${date}.json`);
-}
-
-async function readUsage(date: string): Promise<UsageFile> {
-  try {
-    const raw = await fs.readFile(fileFor(date), 'utf8');
-    const parsed = JSON.parse(raw) as UsageFile;
-    if (parsed && parsed.date === date && parsed.counters) return parsed;
-  } catch {
-    // 文件不存在或损坏都视为空
-  }
-  return { date, counters: {} };
-}
-
-async function writeUsage(usage: UsageFile): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  // 先写临时文件再改名，尽量避免并发写坏
-  const target = fileFor(usage.date);
-  const tmp = `${target}.${process.pid}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(usage), 'utf8');
-  await fs.rename(tmp, target);
-}
-
 export type QuotaInfo = {
   limit: number;
   used: number;
   remaining: number;
-  limited: boolean; // 是否已达上限
+  limited: boolean;
   date: string;
 };
-
-// 只读查询：用于 GET 状态、也用于 POST 预检
-export async function getQuota(clientKey: string): Promise<QuotaInfo> {
-  const date = todayKey();
-  const usage = await readUsage(date);
-  const used = usage.counters[clientKey] ?? 0;
-  const remaining = Math.max(0, DAILY_LIMIT - used);
-  return { limit: DAILY_LIMIT, used, remaining, limited: used >= DAILY_LIMIT, date };
-}
 
 export type ConsumeResult = {
   ok: boolean;
   info: QuotaInfo;
 };
 
-// 只读预检：不扣减，仅判断是否已超限（用于「先检查、成功后扣减」流程）
-export async function precheck(clientKey: string): Promise<QuotaInfo> {
-  return getQuota(clientKey);
+// ---------------------------------------------------------------- date bucket
+
+function todayKey(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
-// 成功后扣减：写入 used+1。用于确认 AI 调用成功后再计数，
-// 避免因 AI 调用失败而白白消耗用户的每日额度。
-export async function commit(clientKey: string): Promise<QuotaInfo> {
-  const date = todayKey();
-  const usage = await readUsage(date);
-  const used = usage.counters[clientKey] ?? 0;
-  usage.counters[clientKey] = used + 1;
-  await writeUsage(usage);
-  const newUsed = used + 1;
+// ---------------------------------------------------------------- Redis (REST)
+
+function redisConfig(): { url: string; token: string } | null {
+  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '';
+  if (!url || !token) return null;
+  return { url: url.replace(/\/$/, ''), token };
+}
+
+async function redisCmd(cmd: (string | number)[]): Promise<unknown> {
+  const cfg = redisConfig();
+  if (!cfg) throw new Error('redis-not-configured');
+  const res = await fetch(cfg.url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(cmd),
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(`redis-http-${res.status}`);
+  const data = (await res.json()) as { result?: unknown; error?: string };
+  if (data.error) throw new Error(data.error);
+  return data.result;
+}
+
+function redisKey(date: string, clientKey: string): string {
+  return `etsy:tags:usage:${date}:${clientKey}`;
+}
+
+async function redisGet(date: string, clientKey: string): Promise<number> {
+  const raw = await redisCmd(['GET', redisKey(date, clientKey)]);
+  const n = Number(raw ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+async function redisIncr(date: string, clientKey: string): Promise<number> {
+  const key = redisKey(date, clientKey);
+  const n = Number(await redisCmd(['INCR', key]));
+  if (n === 1) {
+    // 当天首次写入，给个 2 天过期，避免键无限增长
+    await redisCmd(['EXPIRE', key, 172800]);
+  }
+  return Number.isFinite(n) ? n : 0;
+}
+
+// ---------------------------------------------------------------- File backend
+
+function dataDir(): string {
+  if (process.env.USAGE_DIR) return process.env.USAGE_DIR;
+  // Serverless 只允许写 /tmp；自建服务器 / 本地开发用项目内 data/
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) return '/tmp/etsy-usage';
+  return `${process.cwd()}/data`;
+}
+
+async function fileRead(date: string, clientKey: string): Promise<number> {
+  const { promises: fs } = await import('fs');
+  const path = await import('path');
+  const file = path.join(dataDir(), `usage-${date}.json`);
+  try {
+    const raw = await fs.readFile(file, 'utf8');
+    const parsed = JSON.parse(raw) as UsageFile;
+    if (parsed && parsed.date === date && parsed.counters) {
+      return parsed.counters[clientKey] ?? 0;
+    }
+  } catch {
+    // 文件不存在或损坏都视为 0
+  }
+  return 0;
+}
+
+async function fileIncr(date: string, clientKey: string): Promise<number> {
+  const { promises: fs } = await import('fs');
+  const path = await import('path');
+  const dir = dataDir();
+  const file = path.join(dir, `usage-${date}.json`);
+  let usage: UsageFile = { date, counters: {} };
+  try {
+    const raw = await fs.readFile(file, 'utf8');
+    const parsed = JSON.parse(raw) as UsageFile;
+    if (parsed && parsed.date === date && parsed.counters) usage = parsed;
+  } catch {
+    // 视为空文件
+  }
+  const next = (usage.counters[clientKey] ?? 0) + 1;
+  usage.counters[clientKey] = next;
+  await fs.mkdir(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(usage), 'utf8');
+  await fs.rename(tmp, file);
+  return next;
+}
+
+// ---------------------------------------------------------------- unified ops
+
+async function readCount(date: string, clientKey: string): Promise<number> {
+  if (redisConfig()) {
+    try {
+      return await redisGet(date, clientKey);
+    } catch {
+      /* fall through to file */
+    }
+  }
+  try {
+    return await fileRead(date, clientKey);
+  } catch {
+    return 0;
+  }
+}
+
+async function incrCount(date: string, clientKey: string): Promise<number> {
+  if (redisConfig()) {
+    try {
+      return await redisIncr(date, clientKey);
+    } catch {
+      /* fall through to file */
+    }
+  }
+  try {
+    return await fileIncr(date, clientKey);
+  } catch {
+    // 存储不可写：不阻塞服务，按本次请求成功计
+    return (await readCount(date, clientKey).catch(() => 0)) + 1;
+  }
+}
+
+function quotaOf(used: number, date: string): QuotaInfo {
   return {
     limit: DAILY_LIMIT,
-    used: newUsed,
-    remaining: Math.max(0, DAILY_LIMIT - newUsed),
-    limited: newUsed >= DAILY_LIMIT,
+    used,
+    remaining: Math.max(0, DAILY_LIMIT - used),
+    limited: used >= DAILY_LIMIT,
     date,
   };
 }
 
-// 原子扣减：成功时 used+1 并落盘；已超限则 ok=false
+// ---------------------------------------------------------------- public API
+
+export async function getQuota(clientKey: string): Promise<QuotaInfo> {
+  const date = todayKey();
+  return quotaOf(await readCount(date, clientKey), date);
+}
+
+// 只读预检：不扣减，仅判断是否已超限
+export async function precheck(clientKey: string): Promise<QuotaInfo> {
+  return getQuota(clientKey);
+}
+
+// AI 调用成功后扣减一次
+export async function commit(clientKey: string): Promise<QuotaInfo> {
+  const date = todayKey();
+  return quotaOf(await incrCount(date, clientKey), date);
+}
+
+// 原子扣减：已超限则 ok=false
 export async function tryConsume(clientKey: string): Promise<ConsumeResult> {
   const date = todayKey();
-  const usage = await readUsage(date);
-  const used = usage.counters[clientKey] ?? 0;
+  const used = await readCount(date, clientKey);
   if (used >= DAILY_LIMIT) {
-    return {
-      ok: false,
-      info: { limit: DAILY_LIMIT, used, remaining: 0, limited: true, date },
-    };
+    return { ok: false, info: quotaOf(used, date) };
   }
-  usage.counters[clientKey] = used + 1;
-  await writeUsage(usage);
-  const newUsed = used + 1;
-  return {
-    ok: true,
-    info: {
-      limit: DAILY_LIMIT,
-      used: newUsed,
-      remaining: Math.max(0, DAILY_LIMIT - newUsed),
-      limited: newUsed >= DAILY_LIMIT,
-      date,
-    },
-  };
+  return { ok: true, info: quotaOf(await incrCount(date, clientKey), date) };
 }
