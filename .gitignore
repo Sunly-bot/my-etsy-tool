@@ -47,3 +47,6 @@ next-env.d.ts
 .netlify
 
 deploy-log.txt
+
+dev.log
+dev.err
