@@ -43,10 +43,13 @@ function parseJsonLoose(content: string): unknown {
 
 const TAG_MAX_LEN = 20;
 const TAG_TARGET = 13;
-const CANDIDATE_COUNT = 24;
+const CANDIDATE_COUNT = 16;
 const MAX_PER_FIRST_WORD = 3;
 
-// 把模型给的候选池清一遍：去空白、丢超长、去近重复
+// 没有检索价值的单词标签
+const WEAK_SINGLE_WORDS = new Set(['gift', 'gifts', 'cute', 'cool', 'nice', 'pretty', 'handmade', 'new', 'item']);
+
+// 把模型给的候选池清一遍：整形、丢超长、去近重复和无效单词标签
 function cleanPool(input: unknown): { pool: string[]; bad: string[]; dropped: string[] } {
   const raw = Array.isArray(input) ? input : [];
   const seen = new Set<string>();
@@ -55,20 +58,26 @@ function cleanPool(input: unknown): { pool: string[]; bad: string[]; dropped: st
   const dropped: string[] = [];
 
   for (const item of raw) {
-    const tag = String(item ?? '').trim().replace(/\s+/g, ' ');
-    if (!tag) continue;
+    const original = String(item ?? '').trim().replace(/\s+/g, ' ');
+    if (!original) continue;
+    const tag = original.toLowerCase();
+    if (tag.split(' ').length === 1 && WEAK_SINGLE_WORDS.has(tag)) {
+      dropped.push(original);
+      continue;
+    }
+    if (tag.length > TAG_MAX_LEN) {
+      bad.push(original);
+      continue;
+    }
+
     // 词序无关的指纹，避免 "silver gift for anniversary" / "silver anniversary gift" 这类近重复
-    const signal = tag.toLowerCase().split(' ').sort().join(' ');
+    const signal = tag.split(' ').sort().join(' ');
     if (seen.has(signal)) {
-      dropped.push(tag);
+      dropped.push(original);
       continue;
     }
     seen.add(signal);
-    if (tag.length > TAG_MAX_LEN) {
-      bad.push(tag);
-      continue;
-    }
-    pool.push(tag.toLowerCase());
+    pool.push(tag);
   }
 
   return { pool, bad, dropped };
@@ -163,18 +172,18 @@ export async function POST(req: Request) {
             '- Buyer intent: tags should be phrases shoppers actually type, not internal descriptions.',
             '- Coverage: does the set cover material, style, occasion, recipient, and gift intent?',
             '',
-            'Then write candidate tags for the replacement set: give 24 candidates, we pick the best 13.',
+            'Then write candidate tags for the replacement set: give 16 candidates, we pick the best 13.',
             '',
             'Reply with a single JSON object only (no code fences, no commentary):',
-            '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"the current tag","problem":"max 12 words"}],"tags":["candidate1","candidate2","...24 items"],"notes":[{"tag":"one of your candidates","why":"max 10 words"}]}',
+            '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"the current tag","problem":"max 12 words"}],"tags":["candidate1","candidate2","...16 items"],"notes":[{"tag":"one of your candidates","why":"max 10 words"}]}',
             '',
             'Rules for the candidates:',
-            '1. 24 items, all lowercase, English.',
-            '2. HARD LIMIT: every tag must be 20 characters or fewer, spaces included. Count each tag before you answer; a tag of 21 characters is worthless on Etsy.',
+            '1. 16 items, all lowercase, English.',
+            '2. Every tag must be 20 characters or fewer, spaces included. Aim for 10-18 characters and count before answering; over-long tags are discarded.',
             '3. Never abbreviate, hyphenate or cut a word in half to fit. If a phrase is too long, pick a shorter phrase that means the same thing.',
             '4. Tags must read like something a shopper actually types: "moon pendant necklace", "gift for her", "soy candle tin". Do not invent abstract phrases like "silver ring occasion" or "ring elegant style".',
-            '5. No duplicates and no near-duplicates.',
-            '6. Cover different angles: product type, material, style, occasion, recipient, gift.',
+            '5. No duplicates and no near-duplicates. Vary the first word across candidates.',
+            '6. Cover product type, material, style, occasion, recipient, gift.',
             '7. "issues" holds at most 6 items - only the tags that actually have a problem.',
             '8. "notes" holds 3 to 5 items explaining your most important choices.',
           ].join('\n')
@@ -182,7 +191,7 @@ export async function POST(req: Request) {
             'You are an expert Etsy tag strategist. Based on the product title and category provided, write 24 candidate English SEO tags; the best 13 will be picked.',
             '',
             'Requirements:',
-            '1. HARD LIMIT: each tag must be 20 characters or fewer, spaces included. Count before answering.',
+            '1. Each tag must be 20 characters or fewer, spaces included; aim for 10-18 characters.',
             '2. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
             '3. Tags must read like real shopper searches, lowercase, no duplicates.',
             '4. Cover different angles: product type, material, style, occasion and recipient.',
@@ -194,7 +203,29 @@ export async function POST(req: Request) {
         ? `Listing title: ${title}\nCategory: ${category || 'not specified'}\nCurrent tags: ${existingTags}`
         : `Product title: ${title}\nCategory: ${category}`;
 
-    // 3. Call the AI
+    // 3. 三路并行出候选：产品/材质、场合/收礼人、风格/同义词。合成一个池子后由代码挑 13 条
+    const ANGLES = [
+      'Focus on product type and material: what exactly is it, what is it made of, what form does it take.',
+      'Focus on occasion, recipient and gift intent: who is it for, when is it given.',
+      'Focus on style, aesthetic and synonyms: how a shopper describes the look in their own words.',
+    ];
+
+    const batchSystem = (angle: string) =>
+      [
+        `You write Etsy tag candidates for a listing. Return ${CANDIDATE_COUNT} tags: all lowercase, English.`,
+        `Each tag must be 20 characters or fewer including spaces. Aim for 10-18 characters. Count the characters before you answer.`,
+        'Never abbreviate, hyphenate or cut a word in half to fit; if a phrase is too long, use a shorter phrase with the same meaning.',
+        'Every tag must read like something a shopper actually types, for example "moon pendant necklace", "gift for her", "soy candle tin". Never invent abstract phrases.',
+        'No duplicates and no near-duplicates. Vary the first word; do not start every tag with the same word.',
+        angle,
+        `Reply with a pure JSON array of ${CANDIDATE_COUNT} strings only, no commentary, no code fences.`,
+      ].join('\n');
+
+    const batchUser =
+      mode === 'audit'
+        ? `Listing title: ${title}\nCategory: ${category || 'not specified'}\nCurrent tags: ${existingTags}\nRewrite tags that fix the problems in the current set.`
+        : `Product title: ${title}\nCategory: ${category || 'not specified'}`;
+
     const askModel = async (sys: string, user: string) => {
       const completion = await openai.chat.completions.create({
         model: 'glm-4-flash',
@@ -206,9 +237,6 @@ export async function POST(req: Request) {
       return completion.choices[0]?.message?.content || '';
     };
 
-    const content = await askModel(systemPrompt, userPrompt);
-    const parsed = parseJsonLoose(content);
-
     let issues: TagIssue[] = [];
     let notes: TagNote[] = [];
     let verdict = '';
@@ -216,7 +244,13 @@ export async function POST(req: Request) {
     let bad: string[] = [];
 
     if (mode === 'audit') {
-      const obj = (parsed ?? {}) as {
+      // 改稿模式：第一路同时产出诊断结论，另外两路纯候选
+      const [auditContent, ...extraBatches] = await Promise.all([
+        askModel(systemPrompt, userPrompt),
+        ...ANGLES.slice(1).map((angle) => askModel(batchSystem(angle), batchUser)),
+      ]);
+
+      const obj = (parseJsonLoose(auditContent) ?? {}) as {
         verdict?: unknown;
         issues?: unknown;
         tags?: unknown;
@@ -248,11 +282,15 @@ export async function POST(req: Request) {
           .filter((n) => n.tag.length > 0)
           .slice(0, 5);
       }
+      for (const content of extraBatches) {
+        const parsedExtra = parseJsonLoose(content);
+        pool.push(...cleanPool(parsedExtra).pool);
+      }
     } else {
-      // 生成模式：模型可能返回数组，也可能返回 { tags: [...] }
-      const asArray = Array.isArray(parsed) ? parsed : null;
-      const asObject = parsed && !Array.isArray(parsed) ? (parsed as { tags?: unknown }) : null;
-      ({ pool, bad } = cleanPool(asArray ?? asObject?.tags ?? []));
+      const batches = await Promise.all(ANGLES.map((angle) => askModel(batchSystem(angle), batchUser)));
+      for (const content of batches) {
+        pool.push(...cleanPool(parseJsonLoose(content)).pool);
+      }
     }
 
     let tags = pickTags(pool);
