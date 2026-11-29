@@ -61,7 +61,17 @@ function cleanPool(input: unknown): { pool: string[]; bad: string[]; dropped: st
     const original = String(item ?? '').trim().replace(/\s+/g, ' ');
     if (!original) continue;
     const tag = original.toLowerCase();
-    if (tag.split(' ').length === 1 && WEAK_SINGLE_WORDS.has(tag)) {
+    const words = tag.split(' ');
+    if (tag.startsWith('for ')) {
+      dropped.push(original);
+      continue;
+    }
+    // 同一个词重复出现（silver silver / vintage vintage tin）直接丢掉
+    if (new Set(words).size !== words.length) {
+      dropped.push(original);
+      continue;
+    }
+    if (words.length === 1 && WEAK_SINGLE_WORDS.has(tag)) {
       dropped.push(original);
       continue;
     }
@@ -83,33 +93,168 @@ function cleanPool(input: unknown): { pool: string[]; bad: string[]; dropped: st
   return { pool, bad, dropped };
 }
 
-// 从候选池里挑 13 条：优先更具体的多词短语，并限制同一首词最多出现 3 次
-function pickTags(pool: string[]): string[] {
-  const ranked = [...pool].sort((a, b) => {
-    const wordsA = a.split(' ').length;
-    const wordsB = b.split(' ').length;
-    const scoreA = (wordsA >= 2 ? 100 : 0) + a.length;
-    const scoreB = (wordsB >= 2 ? 100 : 0) + b.length;
-    return scoreB - scoreA;
-  });
+// 从候选池里挑 13 条：前 9 条优先含产品词的短语，后 4 条留给礼物/场合类，避免整组都是产品变体
+function pickTags(pool: string[], anchors: string[] = []): string[] {
+  const score = (tag: string) => {
+    const hit = anchors.some((anchor) => (anchor ? tag.includes(anchor) : false)) ? 200 : 0;
+    const multi = tag.split(' ').length >= 2 ? 100 : 0;
+    return hit + multi + tag.length;
+  };
+  const ranked = [...pool].sort((a, b) => score(b) - score(a));
+  const anchored = ranked.filter((tag) => anchors.some((anchor) => anchor && tag.includes(anchor)));
+  const others = ranked.filter((tag) => !anchors.some((anchor) => anchor && tag.includes(anchor)));
 
   const picked: string[] = [];
   const counts = new Map<string, number>();
 
-  for (const cap of [MAX_PER_FIRST_WORD, MAX_PER_FIRST_WORD + 1, CANDIDATE_COUNT]) {
-    for (const tag of ranked) {
-      if (picked.length >= TAG_TARGET) break;
-      if (picked.includes(tag)) continue;
-      const first = tag.split(' ')[0];
-      const used = counts.get(first) ?? 0;
-      if (used >= cap) continue;
-      picked.push(tag);
-      counts.set(first, used + 1);
+  const take = (list: string[], limit: number) => {
+    for (const cap of [MAX_PER_FIRST_WORD, MAX_PER_FIRST_WORD + 1, CANDIDATE_COUNT]) {
+      for (const tag of list) {
+        if (picked.length >= limit) break;
+        if (picked.includes(tag)) continue;
+        const first = tag.split(' ')[0];
+        const used = counts.get(first) ?? 0;
+        if (used >= cap) continue;
+        picked.push(tag);
+        counts.set(first, used + 1);
+      }
+      if (picked.length >= limit) break;
     }
-    if (picked.length >= TAG_TARGET) break;
-  }
+  };
+
+  // 9 条产品向 + 4 条场合/礼物向，再兜底补满
+  take(anchored, anchors.length ? Math.min(TAG_TARGET, 9) : TAG_TARGET);
+  if (picked.length < TAG_TARGET) take(others, TAG_TARGET);
+  if (picked.length < TAG_TARGET) take(ranked, TAG_TARGET);
 
   return picked.slice(0, TAG_TARGET);
+}
+
+const SLOT_KEYS = ['product', 'material', 'style', 'occasion', 'recipient', 'gift'] as const;
+type SlotKey = (typeof SLOT_KEYS)[number];
+type Keywords = Record<SlotKey, string[]>;
+
+function emptyKeywords(): Keywords {
+  return { product: [], material: [], style: [], occasion: [], recipient: [], gift: [] };
+}
+
+function normalizeItem(value: unknown): string {
+  return String(value ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s'-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// 槽位里的单个词：不超过 3 个词、不超过 16 字符，避免拼出来的标签过长
+function usableItem(item: string): boolean {
+  const words = item.split(' ').filter(Boolean);
+  return item.length >= 3 && item.length <= 16 && words.length <= 3;
+}
+
+// 场合只能是真实的购买场景，避免模型塞进形容词
+const OCCASIONS = new Set([
+    'birthday', 'anniversary', 'christmas', 'holiday', 'holidays', 'wedding', 'housewarming',
+    'graduation', 'valentine', 'valentines', 'mother day', 'father day', 'baby shower',
+    'engagement', 'retirement', 'thank you', 'get well', 'new home', 'bridesmaid',
+    'teacher', 'promotion', 'new job', 'self care', 'everyday', 'daily use', 'gift giving',
+]);
+
+const PRONOUNS = new Set(['him', 'her', 'them', 'himself', 'herself', 'themselves', 'man', 'woman', 'men', 'women', 'male', 'female']);
+
+// 按槽位检查词条是否可用，顺手把 recipient 补成 "for xxx"
+function normalizeSlotItem(key: SlotKey, raw: string): string {
+  let item = normalizeItem(raw);
+  if (!item) return '';
+  if (key === 'recipient') {
+    if (!item.startsWith('for ')) item = `for ${item.replace(/^for\s+/, '')}`;
+  }
+  return item;
+}
+
+function validSlotItem(key: SlotKey, item: string): boolean {
+  if (!usableItem(item)) return false;
+  const words = item.split(' ');
+  if (words.some((w) => PRONOUNS.has(w) && !(key === 'recipient' && words[0] === 'for'))) return false;
+
+  switch (key) {
+    case 'product':
+      return !item.includes('gift') && !item.startsWith('for ') && !item.includes('scent');
+    case 'material':
+      return !item.includes('gift') && !item.startsWith('for ');
+    case 'style':
+      return !item.includes('gift') && !item.startsWith('for ') && !item.includes('scent');
+    case 'occasion':
+      return OCCASIONS.has(item.replace(/'s$/, '').replace(/\s+/g, ' '));
+    case 'recipient':
+      return /^for [a-z][a-z' ]*$/.test(item) && words.length <= 3;
+    case 'gift':
+      return item.includes('gift');
+    default:
+      return true;
+  }
+}
+
+function parseKeywords(input: unknown): Keywords {
+  const out = emptyKeywords();
+  if (!input || typeof input !== 'object') return out;
+  const src = input as Record<string, unknown>;
+
+  for (const key of SLOT_KEYS) {
+    const list = Array.isArray(src[key]) ? src[key] : [];
+    const seen = new Set<string>();
+    for (const raw of list) {
+      const value = normalizeSlotItem(key, String(raw ?? ''));
+      if (!value || !validSlotItem(key, value) || seen.has(value)) continue;
+      seen.add(value);
+      out[key].push(value);
+      if (out[key].length >= 10) break;
+    }
+  }
+
+  return out;
+}
+
+function mergeKeywords(a: Keywords, b: Keywords): Keywords {
+  const out = emptyKeywords();
+  for (const key of SLOT_KEYS) {
+    const seen = new Set<string>();
+    for (const item of [...a[key], ...b[key]]) {
+      if (seen.has(item)) continue;
+      seen.add(item);
+      out[key].push(item);
+    }
+  }
+  return out;
+}
+
+// 按固定模板拼标签：材质+产品、风格+产品、产品+场合、产品+礼物、产品+收礼人，最后是单词兜底
+function composeTags(keywords: Keywords): string[] {
+  const out: string[] = [];
+  const push = (value: string) => {
+    const tag = value.replace(/\s+/g, ' ').trim();
+    if (tag && tag.split(' ').length <= 3) out.push(tag);
+  };
+
+  for (const product of keywords.product) {
+    for (const material of keywords.material) push(`${material} ${product}`);
+    for (const style of keywords.style) push(`${style} ${product}`);
+    for (const recipient of keywords.recipient) push(`${product} ${recipient}`);
+    push(product);
+  }
+  for (const occasion of keywords.occasion) {
+    for (const gift of keywords.gift) push(`${occasion} ${gift}`);
+    push(`${occasion} gift`);
+  }
+  for (const gift of keywords.gift) push(gift);
+  for (const material of keywords.material) {
+    if (material.split(' ').length === 2) push(material);
+  }
+  for (const style of keywords.style) {
+    if (style.split(' ').length === 2) push(style);
+  }
+
+  return out;
 }
 
 export async function POST(req: Request) {
@@ -160,70 +305,42 @@ export async function POST(req: Request) {
       apiKey: process.env.OPENAI_API_KEY || '',
     });
 
+    // 2b. 模型只产关键词槽位，标签由代码按语法模板拼装
+    const slotInstruction = [
+      'You are a senior Etsy SEO strategist building listing tags.',
+      'Etsy allows 13 tags, each 20 characters at most. Do not write full tags; fill keyword slots and the tags are assembled from them.',
+      '',
+      'Output a single JSON object, no code fences, no commentary:',
+      '{"keywords":{"product":[],"material":[],"style":[],"occasion":[],"recipient":[],"gift":[]}}',
+      '',
+      'Rules for every slot:',
+      '- 6 to 8 items each, lowercase, American English, no punctuation.',
+      '- Each item is 1 or 2 words, 14 characters at most. Never abbreviate, hyphenate or truncate a word.',
+      '- Use words real shoppers type; never invent unnatural word pairs. Never put a pronoun (him, her, men, women) in product, material or style.',
+      '- product: a noun phrase for what the item is, e.g. "pendant necklace", "soy candle", "candle tin".',
+      '- material: what it is made of, e.g. "sterling silver", "soy wax", "beeswax".',
+      '- style: an adjective or adjective phrase for the look, e.g. "vintage", "minimalist", "moon", "farmhouse".',
+      '- occasion: one event noun only, e.g. "birthday", "anniversary", "housewarming", "christmas". No adjectives here.',
+      '- recipient: always two or three words starting with "for", e.g. "for her", "for mom", "for women".',
+      '- gift: always contains the word gift, e.g. "gift for her", "gift idea", "handmade gift".',
+    ].join('\n');
+
     const systemPrompt =
       mode === 'audit'
         ? [
-            'You are a senior Etsy SEO consultant auditing a seller\'s existing tags.',
-            'The seller gives you one listing title and the tags they currently use.',
+            'First audit the tags the seller currently uses. Judge length (20 character cap, vague one-word tags), repetition, buyer intent and coverage.',
             '',
-            'Judge every current tag on these criteria:',
-            '- Length: Etsy caps each tag at 20 characters. Flag anything longer, and anything suspiciously short or vague ("gift", "cute").',
-            '- Repetition: tags that are near-duplicates of each other waste slots.',
-            '- Buyer intent: tags should be phrases shoppers actually type, not internal descriptions.',
-            '- Coverage: does the set cover material, style, occasion, recipient, and gift intent?',
+            'Put the audit result and the keyword slots in one JSON object:',
+            '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"current tag","problem":"max 12 words"}],"notes":[{"tag":"planned tag","why":"max 10 words"}],"keywords":{"product":[],"material":[],"style":[],"occasion":[],"recipient":[],"gift":[]}}',
+            '"issues" holds at most 6 items; "notes" holds 3 to 5 items.',
             '',
-            'Then write candidate tags for the replacement set: give 16 candidates, we pick the best 13.',
-            '',
-            'Reply with a single JSON object only (no code fences, no commentary):',
-            '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"the current tag","problem":"max 12 words"}],"tags":["candidate1","candidate2","...16 items"],"notes":[{"tag":"one of your candidates","why":"max 10 words"}]}',
-            '',
-            'Rules for the candidates:',
-            '1. 16 items, all lowercase, English.',
-            '2. Every tag must be 20 characters or fewer, spaces included. Aim for 10-18 characters and count before answering; over-long tags are discarded.',
-            '3. Never abbreviate, hyphenate or cut a word in half to fit. If a phrase is too long, pick a shorter phrase that means the same thing.',
-            '4. Tags must read like something a shopper actually types: "moon pendant necklace", "gift for her", "soy candle tin". Do not invent abstract phrases like "silver ring occasion" or "ring elegant style".',
-            '5. No duplicates and no near-duplicates. Vary the first word across candidates.',
-            '6. Cover product type, material, style, occasion, recipient, gift.',
-            '7. "issues" holds at most 6 items - only the tags that actually have a problem.',
-            '8. "notes" holds 3 to 5 items explaining your most important choices.',
+            slotInstruction,
           ].join('\n')
-        : [
-            'You are an expert Etsy tag strategist. Based on the product title and category provided, write 24 candidate English SEO tags; the best 13 will be picked.',
-            '',
-            'Requirements:',
-            '1. Each tag must be 20 characters or fewer, spaces included; aim for 10-18 characters.',
-            '2. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
-            '3. Tags must read like real shopper searches, lowercase, no duplicates.',
-            '4. Cover different angles: product type, material, style, occasion and recipient.',
-            '5. Return a pure JSON array of 24 strings only, with no extra explanation or code fences (do not use ```json).',
-          ].join('\n');
+        : slotInstruction;
 
     const userPrompt =
       mode === 'audit'
         ? `Listing title: ${title}\nCategory: ${category || 'not specified'}\nCurrent tags: ${existingTags}`
-        : `Product title: ${title}\nCategory: ${category}`;
-
-    // 3. 三路并行出候选：产品/材质、场合/收礼人、风格/同义词。合成一个池子后由代码挑 13 条
-    const ANGLES = [
-      'Focus on product type and material: what exactly is it, what is it made of, what form does it take.',
-      'Focus on occasion, recipient and gift intent: who is it for, when is it given.',
-      'Focus on style, aesthetic and synonyms: how a shopper describes the look in their own words.',
-    ];
-
-    const batchSystem = (angle: string) =>
-      [
-        `You write Etsy tag candidates for a listing. Return ${CANDIDATE_COUNT} tags: all lowercase, English.`,
-        `Each tag must be 20 characters or fewer including spaces. Aim for 10-18 characters. Count the characters before you answer.`,
-        'Never abbreviate, hyphenate or cut a word in half to fit; if a phrase is too long, use a shorter phrase with the same meaning.',
-        'Every tag must read like something a shopper actually types, for example "moon pendant necklace", "gift for her", "soy candle tin". Never invent abstract phrases.',
-        'No duplicates and no near-duplicates. Vary the first word; do not start every tag with the same word.',
-        angle,
-        `Reply with a pure JSON array of ${CANDIDATE_COUNT} strings only, no commentary, no code fences.`,
-      ].join('\n');
-
-    const batchUser =
-      mode === 'audit'
-        ? `Listing title: ${title}\nCategory: ${category || 'not specified'}\nCurrent tags: ${existingTags}\nRewrite tags that fix the problems in the current set.`
         : `Product title: ${title}\nCategory: ${category || 'not specified'}`;
 
     const askModel = async (sys: string, user: string) => {
@@ -237,29 +354,22 @@ export async function POST(req: Request) {
       return completion.choices[0]?.message?.content || '';
     };
 
+    const content = await askModel(systemPrompt, userPrompt);
+    const parsed = (parseJsonLoose(content) ?? {}) as {
+      verdict?: unknown;
+      issues?: unknown;
+      notes?: unknown;
+      keywords?: unknown;
+    };
+
     let issues: TagIssue[] = [];
     let notes: TagNote[] = [];
     let verdict = '';
-    let pool: string[] = [];
-    let bad: string[] = [];
 
     if (mode === 'audit') {
-      // 改稿模式：第一路同时产出诊断结论，另外两路纯候选
-      const [auditContent, ...extraBatches] = await Promise.all([
-        askModel(systemPrompt, userPrompt),
-        ...ANGLES.slice(1).map((angle) => askModel(batchSystem(angle), batchUser)),
-      ]);
-
-      const obj = (parseJsonLoose(auditContent) ?? {}) as {
-        verdict?: unknown;
-        issues?: unknown;
-        tags?: unknown;
-        notes?: unknown;
-      };
-      ({ pool, bad } = cleanPool(obj.tags));
-      verdict = String(obj.verdict ?? '').slice(0, 200);
-      if (Array.isArray(obj.issues)) {
-        issues = obj.issues
+      verdict = String(parsed.verdict ?? '').slice(0, 200);
+      if (Array.isArray(parsed.issues)) {
+        issues = parsed.issues
           .map((i) => {
             const row = (i ?? {}) as { tag?: unknown; problem?: unknown };
             return {
@@ -270,8 +380,8 @@ export async function POST(req: Request) {
           .filter((i) => i.tag.length > 0)
           .slice(0, 6);
       }
-      if (Array.isArray(obj.notes)) {
-        notes = obj.notes
+      if (Array.isArray(parsed.notes)) {
+        notes = parsed.notes
           .map((n) => {
             const row = (n ?? {}) as { tag?: unknown; why?: unknown };
             return {
@@ -282,51 +392,29 @@ export async function POST(req: Request) {
           .filter((n) => n.tag.length > 0)
           .slice(0, 5);
       }
-      for (const content of extraBatches) {
-        const parsedExtra = parseJsonLoose(content);
-        pool.push(...cleanPool(parsedExtra).pool);
-      }
-    } else {
-      const batches = await Promise.all(ANGLES.map((angle) => askModel(batchSystem(angle), batchUser)));
-      for (const content of batches) {
-        pool.push(...cleanPool(parseJsonLoose(content)).pool);
-      }
     }
 
-    let tags = pickTags(pool);
+    const keywords = parseKeywords(parsed.keywords);
+    let tags = pickTags(cleanPool(composeTags(keywords)).pool, keywords.product);
 
-    // 3b. 清完之后不足 13 条时，补一次候选（合并进候选池再挑）
+    // 3b. 组合出的标签不足 13 条时，补一轮槽位再来一次
     if (tags.length < TAG_TARGET) {
-      const problems: string[] = [];
-      if (bad.length) {
-        problems.push(`These exceed 20 characters and were rejected: ${bad.join(', ')}`);
-      }
-      problems.push(`Only ${pool.length} usable candidates survived (length or duplicates).`);
+      const used = (Object.keys(keywords) as SlotKey[])
+        .flatMap((key) => keywords[key])
+        .slice(0, 24)
+        .join(', ');
       const repairSystem = [
-        `You write Etsy tag candidates. Answer with ${CANDIDATE_COUNT} tags, all lowercase, each 20 characters or fewer including spaces.`,
-        'Count every tag before you answer. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
-        'Every tag must read like a real shopper search phrase. No near-duplicates.',
-        'Avoid the words and phrasings already used in this list, they were rejected or too repetitive:',
-        pool.slice(0, 8).join(', '),
-        `Reply with a pure JSON array of ${CANDIDATE_COUNT} strings only, no commentary, no code fences.`,
-      ].join('\n');
-      const repairUser = [
-        `Listing title: ${title}`,
-        `Category: ${category || 'not specified'}`,
-        problems.join('\n'),
-        'Write a fresh batch of candidates with the rules above.',
+        slotInstruction,
+        '',
+        `Skip these words, they are already used or produced bad tags: ${used}`,
+        'Add fresh items that fill the gaps, especially occasion, recipient and gift.',
       ].join('\n');
 
-      const repairContent = await askModel(repairSystem, repairUser);
-      const repairParsed = parseJsonLoose(repairContent);
-      const extra = cleanPool(
-        Array.isArray(repairParsed)
-          ? repairParsed
-          : (repairParsed as { tags?: unknown } | null)?.tags
-      );
-      tags = pickTags([...pool, ...extra.pool]);
+      const repairContent = await askModel(repairSystem, userPrompt);
+      const parsedRepair = (parseJsonLoose(repairContent) ?? {}) as { keywords?: unknown };
+      const merged = mergeKeywords(keywords, parseKeywords(parsedRepair.keywords ?? parsedRepair));
+      tags = pickTags(cleanPool(composeTags(merged)).pool, merged.product);
     }
-
     if (tags.length === 0) {
       const res = NextResponse.json(
         { error: 'The AI returned no usable tags. Please try again.' },
