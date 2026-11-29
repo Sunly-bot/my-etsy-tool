@@ -135,20 +135,24 @@ export async function POST(req: Request) {
             '{"verdict":"one sentence summary of the biggest problem","issues":[{"tag":"the current tag","problem":"max 12 words"}],"tags":["tag1","tag2","...13 items"],"notes":[{"tag":"one of your new tags","why":"max 10 words"}]}',
             '',
             'Rules for the replacement tags:',
-            '1. Exactly 13 items, each at most 20 characters, English, lowercase preferred.',
-            '2. Long-tail buyer phrases, no duplicates, no single-word tags unless the word is a real search phrase.',
-            '3. Cover different angles: product type, material, style, occasion, recipient, gift.',
-            '4. "issues" holds at most 6 items - only the tags that actually have a problem.',
-            '5. "notes" holds 3 to 5 items explaining your most important choices.',
+            '1. Exactly 13 items, all lowercase, English.',
+            '2. HARD LIMIT: every tag must be 20 characters or fewer, spaces included. Count each tag before you answer; a tag of 21 characters is worthless on Etsy.',
+            '3. Never abbreviate, hyphenate or cut a word in half to fit. If a phrase is too long, pick a shorter phrase that means the same thing.',
+            '4. Tags must read like something a shopper actually types: "moon pendant necklace", "gift for her", "soy candle tin". Do not invent abstract phrases like "silver ring occasion" or "ring elegant style".',
+            '5. No duplicates and no near-duplicates; no more than 3 tags may start with the same first word.',
+            '6. Cover different angles: product type, material, style, occasion, recipient, gift.',
+            '7. "issues" holds at most 6 items - only the tags that actually have a problem.',
+            '8. "notes" holds 3 to 5 items explaining your most important choices.',
           ].join('\n')
         : [
             'You are an expert Etsy tag strategist. Based on the product title and category provided, generate 13 high-quality English SEO search tags.',
             '',
             'Requirements:',
-            '1. Each tag must be no longer than 20 characters.',
-            '2. Long-tail buyer phrases, no duplicates.',
-            '3. Return a pure JSON array only, with no extra explanation or code fences (do not use ```json).',
-            '4. Make the tags specific, long-tail, and relevant to Etsy search.',
+            '1. HARD LIMIT: each tag must be 20 characters or fewer, spaces included. Count before answering.',
+            '2. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
+            '3. Tags must read like real shopper searches, lowercase, no duplicates.',
+            '4. No more than 3 tags may start with the same first word; vary product type, material, style, occasion and recipient.',
+            '5. Return a pure JSON array only, with no extra explanation or code fences (do not use ```json).',
           ].join('\n');
 
     const userPrompt =
@@ -227,17 +231,16 @@ export async function POST(req: Request) {
         problems.push(`Only ${tags.length} usable tags survived (duplicates or length).`);
       }
       const repairSystem = [
-        'You fix Etsy tag sets. Return exactly 13 tags that each fit inside 20 characters.',
-        'Every tag must be a distinct buyer search phrase; no near-duplicates, no single vague words like "gift".',
-        'Count characters carefully - 20 is a hard limit, including spaces.',
+        'You fix Etsy tag sets. Answer with exactly 13 tags, all lowercase, each 20 characters or fewer including spaces.',
+        'Count every tag before you answer. Never abbreviate or cut a word in half to fit; choose a shorter phrase instead.',
+        'Every tag must read like a real shopper search phrase. No near-duplicates, no more than 3 tags starting with the same word.',
         'Reply with a pure JSON array of 13 strings only, no commentary, no code fences.',
       ].join('\n');
       const repairUser = [
         `Listing title: ${title}`,
         `Category: ${category || 'not specified'}`,
         problems.join('\n'),
-        'Keep the tags that already work if they are in this list, and replace the rest:',
-        `Working tags: ${tags.join(', ')}`,
+        'Rewrite the whole set from scratch with the rules above. Do not reuse broken or truncated tags.',
       ].join('\n');
 
       const repairContent = await askModel(repairSystem, repairUser);
