@@ -50,3 +50,6 @@ deploy-log.txt
 
 dev.log
 dev.err
+
+shots/
+
