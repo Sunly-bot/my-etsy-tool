@@ -99,10 +99,10 @@ export async function recordVisit(rawSource: string): Promise<void> {
   }
 }
 
-async function listKeys(prefix: string): Promise<string[]> {
+async function listKeys(): Promise<string[]> {
   if (!blobsReady()) return [];
   try {
-    const res = await fetch(`${blobBase()}?prefix=${part(prefix)}`, {
+    const res = await fetch(blobBase(), {
       headers: headers(),
       cache: 'no-store',
       signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
@@ -114,8 +114,16 @@ async function listKeys(prefix: string): Promise<string[]> {
       : Array.isArray((data as { blobs?: unknown })?.blobs)
         ? ((data as { blobs: unknown[] }).blobs as unknown[])
         : [];
+    // 列表接口返回的 key 是 URL 编码过的，这里解回原文
     return rows
-      .map((row) => (typeof row === 'string' ? row : String((row as { key?: unknown })?.key ?? '')))
+      .map((row) => {
+        const key = typeof row === 'string' ? row : String((row as { key?: unknown })?.key ?? '');
+        try {
+          return decodeURIComponent(key);
+        } catch {
+          return key;
+        }
+      })
       .filter(Boolean);
   } catch (err) {
     if (isFatal(err)) blobsDisabled = true;
@@ -124,10 +132,11 @@ async function listKeys(prefix: string): Promise<string[]> {
 }
 
 async function countFor(date: string): Promise<SourceCount[]> {
-  const keys = await listKeys(`${date}:`);
+  const prefix = `${date}:`;
+  const keys = (await listKeys()).filter((key) => key.startsWith(prefix));
   const rows: SourceCount[] = [];
   for (const key of keys.slice(0, 300)) {
-    const source = key.slice(date.length + 1);
+    const source = key.slice(prefix.length);
     if (!source) continue;
     try {
       rows.push({ source, count: await blobRead(key) });
