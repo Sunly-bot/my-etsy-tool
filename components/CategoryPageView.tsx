@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import TagGenerator from '@/components/TagGenerator';
+import DirectoryBadges from '@/components/DirectoryBadges';
 import type { CategoryPage } from '@/lib/categories';
 
 export default function CategoryPageView({ page }: { page: CategoryPage }) {
@@ -111,6 +112,7 @@ export default function CategoryPageView({ page }: { page: CategoryPage }) {
             Terms of Service
           </Link>
         </footer>
+        <DirectoryBadges />
       </div>
 
       <script

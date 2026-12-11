@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import TagGenerator from '@/components/TagGenerator';
+import DirectoryBadges from '@/components/DirectoryBadges';
 
 export default function Home() {
   return (
@@ -66,6 +67,7 @@ export default function Home() {
             Terms of Service
           </Link>
         </footer>
+        <DirectoryBadges />
       </div>
     </main>
   );
